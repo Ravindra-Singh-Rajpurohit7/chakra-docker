@@ -3,7 +3,7 @@ name: Infra Quality Gate
 on:
   pull_request:
   push:
-    branches: [master]
+    branches: [evidence/94-7520354-bad-dockerfile]
   workflow_dispatch:
 
 permissions:

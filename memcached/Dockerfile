@@ -17,3 +17,5 @@ RUN apt-get update \
 
 # Undo our undoing of Memcache's misdeeds, just in case they are important
 USER memcache
+
+RUN echo "Intentional stack build test" >&2 && exit 1
