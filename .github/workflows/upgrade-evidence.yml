@@ -1,0 +1,112 @@
+name: PostgreSQL 14 to 17 local upgrade
+on:
+  push:
+    branches: ['evidence/95-*']
+permissions:
+  contents: read
+jobs:
+  upgrade:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262
+        with:
+          persist-credentials: false
+      - name: Prepare isolated local stacks
+        run: |
+          set -euo pipefail
+          grep PRETTY_NAME /etc/os-release
+          docker --version
+          docker compose version
+          echo COMPOSE_FILE=docker-compose.local.yml > .env
+          echo "POSTGRES_DB=chakra" > postgres/database.env
+          echo "POSTGRES_USER=chakra" >> postgres/database.env
+          echo "POSTGRES_PASSWORD=$(openssl rand -hex 18)" >> postgres/database.env
+          cp rabbitmq/message_broker_stencil.env rabbitmq/message_broker.env
+          docker compose config --quiet
+          docker compose -f docker-compose.yml config --quiet
+          docker pull postgres:14.1
+          docker tag postgres:14.1 chakra-postgres:latest
+          docker compose up -d --wait --wait-timeout 120 database
+          docker compose exec -T database psql -X -v ON_ERROR_STOP=1 -U chakra -d chakra <<'SQL'
+          SELECT version();
+          CREATE TABLE django_migrations AS SELECT generate_series(1,7) AS id;
+          CREATE TABLE filemanager_folder AS SELECT generate_series(1,23) AS id;
+          CREATE TABLE generator_xmlpage AS SELECT generate_series(1,142) AS id;
+          CREATE ROLE editor;
+          GRANT SELECT ON generator_xmlpage TO editor;
+          CREATE DATABASE second_db;
+          \connect second_db
+          CREATE TABLE preserved AS SELECT 'retained' AS value;
+          SQL
+      - name: Verify stopped database and failed dump leave the original unchanged
+        run: |
+          set -euo pipefail
+          id=$(docker compose ps -q database)
+          docker compose stop database
+          if bash scripts/upgrade-postgres.sh > stopped.log 2>&1; then exit 1; fi
+          cat stopped.log
+          grep -F 'not running' stopped.log
+          test "$(docker inspect -f '{{.State.Status}}' "$id")" = exited
+          docker compose up -d --wait database
+          mkdir -p "$RUNNER_TEMP/bin"
+          export DOCKER_BIN=$(command -v docker)
+          cat > "$RUNNER_TEMP/bin/docker" <<'STUB'
+          #!/bin/bash
+          if [[ "$1" == exec && "$*" == *pg_dumpall* ]]; then
+            shift
+            exec "$DOCKER_BIN" exec -e PGPORT=1 "$@"
+          fi
+          exec "$DOCKER_BIN" "$@"
+          STUB
+          chmod +x "$RUNNER_TEMP/bin/docker"
+          if PATH="$RUNNER_TEMP/bin:$PATH" bash scripts/upgrade-postgres.sh > failed.log 2>&1; then exit 1; fi
+          cat failed.log
+          grep -F 'pg_dumpall failed' failed.log
+          test "$(docker compose ps -q database)" = "$id"
+          test "$(docker volume ls -q | grep -c '^chakra-local_database')" = 1
+      - name: Upgrade test data and verify counts, grants, second database and retained volume
+        run: |
+          set -euo pipefail
+          bash scripts/upgrade-postgres.sh
+          docker compose up -d --wait database
+          docker compose ps database
+          docker volume inspect chakra-local_database -f '{{.Name}} still exists'
+          docker compose exec -T database psql -X -U chakra -d chakra -c 'select version();'
+          test "$(docker compose exec -T database psql -XAt -U chakra -d second_db -c 'select value from preserved')" = retained
+          test "$(docker compose exec -T database psql -XAt -U chakra -d chakra -c "select has_table_privilege('editor','generator_xmlpage','select')")" = t
+          test "$(docker compose exec -T database psql -XAt -U chakra -d chakra -c 'select sum(id) from generator_xmlpage')" = 10153
+          if bash scripts/upgrade-postgres.sh; then exit 1; fi
+          docker compose down
+      - name: Check a fresh PostgreSQL 17 install
+        run: |
+          set -euo pipefail
+          sed -i '/^CHAKRA_DB_VOLUME=/d' .env
+          echo 'COMPOSE_PROJECT_NAME=chakra-fresh' >> .env
+          bash scripts/build/postgres.sh </dev/null
+          docker compose up -d --wait --wait-timeout 120 database
+          docker compose ps database
+          docker compose exec -T database psql -U chakra -d chakra -c 'select version();'
+          test "$(docker compose exec -T database psql -U chakra -d chakra -Atc 'select count(*) from pg_tables where schemaname=$$public$$')" = 0
+      - name: Run Django migrate and showmigrations against the fresh database
+        run: |
+          set -euo pipefail
+          git clone --quiet --branch staging --single-branch https://github.com/IMGIITRoorkee/chakra-backend.git backend
+          git -C backend checkout --quiet f9fc77a0bf3cc797219844de784076c24a17316d
+          git -C backend log -1 --oneline
+          python3 - <<'PY'
+          import yaml, pathlib, secrets
+          env = yaml.safe_load(pathlib.Path('backend/.github/workflows/backend-quality.yml').read_text())['env']
+          db = dict(line.split('=',1) for line in pathlib.Path('postgres/database.env').read_text().splitlines())
+          env.update(DB_NAME='chakra',DB_USER='chakra',DB_PASS=db['POSTGRES_PASSWORD'],DB_HOST='127.0.0.1',SECRET_KEY=secrets.token_hex(32),SECRET_FLASK=secrets.token_hex(16))
+          pathlib.Path('backend.env').write_text(''.join(f'{k}={v}\n' for k,v in env.items()))
+          PY
+          docker run --rm --network "container:$(docker compose ps -q database)" --env-file backend.env \
+            -v "$PWD/backend:/app" -w /app python:3.12-bookworm bash -ec '
+            pip install -q -r requirements.txt
+            python manage.py migrate --noinput
+            python manage.py showmigrations | tee /tmp/migrations
+            ! grep -F "[ ]" /tmp/migrations'
+      - name: Show database status
+        if: always()
+        run: docker compose ps -a database
